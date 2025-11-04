@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />
+  <title>Kendama Lite – iOS Safari</title>
+  <style>
+    html, body { height: 100%; margin: 0; background: #0f1224; color: #e6e8ef; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    #ui { position: fixed; inset: 0; pointer-events: none; }
+    .hud { position: absolute; left: 12px; top: 12px; pointer-events: auto; display:flex; gap:8px; align-items:center; }
+    .btn { background:#1f2345; color:#e6e8ef; border:1px solid #2f3566; padding:10px 12px; border-radius:12px; font-weight:600; font-size:14px; box-shadow:0 4px 12px rgba(0,0,0,.2); }
+    .btn:active { transform: translateY(1px); }
+    .badge { background:#22284f; padding:6px 10px; border-radius:999px; border:1px solid #2f3566; font-size:12px; }
+    .center { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); text-align: center; }
+    #motionGate { background: rgba(15,18,36,.9); padding: 24px; border-radius: 16px; width: min(480px, 88vw); border:1px solid #2f3566; }
+    #motionGate button { margin-top: 12px; }
+    canvas { display:block; width: 100vw; height: 100vh; touch-action: none; }
+    .toast { position: absolute; right: 12px; top: 12px; background:#182045; border:1px solid #2b3164; padding:10px 12px; border-radius:12px; font-size:12px; opacity:.9; }
+  </style>
+</head>
+<body>
+  <canvas id="game"></canvas>
+
+  <div id="ui">
+    <div class="hud">
+      <button id="restart" class="btn">リスタート</button>
+      <span id="score" class="badge">SCORE 0</span>
+      <span id="streak" class="badge">STREAK 0</span>
+    </div>
+
+    <div id="motionGate" class="center" hidden>
+      <h2 style="margin:0 0 8px;">モーションアクセス</h2>
+      <p style="margin:0 0 10px; font-size:14px; line-height:1.6;">端末の傾きで持ち手（けん）を左右に動かせます。<br/>「有効にする」をタップして許可してください（iOS 必須）。</p>
+      <button id="enableMotion" class="btn">有効にする</button>
+      <div style="margin-top:10px; font-size:12px; opacity:.8;">※許可しなくても、ドラッグ操作で遊べます。</div>
+    </div>
+
+    <div id="toast" class="toast" hidden></div>
+  </div>
+
+<script>
+(() => {
+  const DPR = Math.min(2, window.devicePixelRatio || 1);
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const scoreEl = document.getElementById('score');
+  const streakEl = document.getElementById('streak');
+  const motionGate = document.getElementById('motionGate');
+  const enableMotionBtn = document.getElementById('enableMotion');
+  const restartBtn = document.getElementById('restart');
+  const toastEl = document.getElementById('toast');
+
+  function showToast(msg, ms=1600){
+    toastEl.textContent = msg;
+    toastEl.hidden = false;
+    clearTimeout(showToast.tid);
+    showToast.tid = setTimeout(()=> toastEl.hidden = true, ms);
+  }
+
+  let W = 0, H = 0;
+  function resize(){
+    W = Math.floor(window.innerWidth * DPR);
+    H = Math.floor(window.innerHeight * DPR);
+    canvas.width = W; canvas.height = H;
+  }
+  resize();
+  window.addEventListener('resize', resize);
+
+  // --- Game state ---
+  const g = 2500; // gravity px/s^2 in canvas pixels (scaled by DPR)
+  const dtMax = 1/30; // clamp for stability
+
+  // Kendama params (tunable)
+  const tetherLen = 240 * DPR; // 紐の長さ（px）
+  const ballR = 26 * DPR; // 玉半径
+  const cupR = 32 * DPR; // 皿半径（成功判定用）
+  const rimR = 36 * DPR; // リム描画
+  const handleY = H*0.72; // けんのY
+  let handleX = W*0.5; // けんのX（傾きで移動）
+
+  // Ball state
+  let bx = handleX; // start at handle
+  let by = handleY + tetherLen - ballR - 4*DPR;
+  let vx = 0, vy = 0;
+
+  // Scoring
+  let score = 0, streak = 0;
+
+  // Input
+  let dragging = false;
+  let lastTouch = null;
+  let useMotion = false;
+  let gamma = 0; // device tilt
+
+  // Cup position (大皿): on top of handle
+  function cupPos(){
+    return { x: handleX, y: handleY - 42*DPR };
+  }
+
+  // --- Permissions for iOS motion ---
+  function maybeAskMotion(){
+    const hasDevMotion = typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function';
+    if(hasDevMotion){ motionGate.hidden = false; }
+  }
+
+  enableMotionBtn?.addEventListener('click', async ()=>{
+    try{
+      const s = await DeviceMotionEvent.requestPermission();
+      if(s === 'granted'){
+        useMotion = true;
+        window.addEventListener('deviceorientation', (e)=>{
+          // gamma: left(-) / right(+)
+          gamma = (e.gamma || 0);
+        });
+        motionGate.hidden = true;
+        showToast('端末の傾きが有効になりました');
+      } else {
+        showToast('許可されませんでした');
+      }
+    }catch(err){
+      showToast('この端末では許可が不要か、非対応です');
+      motionGate.hidden = true;
+    }
+  });
+
+  // --- Touch controls ---
+  const pointer = {
+    x: 0, y: 0, vx: 0, vy: 0, t: 0
+  };
+  function setPointerFromEvent(e){
+    const t = (e.touches && e.touches[0]) || e; // Touch or Mouse
+    const rect = canvas.getBoundingClientRect();
+    pointer.x = (t.clientX - rect.left) * DPR;
+    pointer.y = (t.clientY - rect.top) * DPR;
+    const now = performance.now();
+    const dt = (now - pointer.t)/1000 || 0.016;
+    pointer.vx = (pointer.x - (lastTouch?.x ?? pointer.x)) / (dt||1);
+    pointer.vy = (pointer.y - (lastTouch?.y ?? pointer.y)) / (dt||1);
+    pointer.t = now;
+    lastTouch = {x: pointer.x, y: pointer.y};
+  }
+
+  canvas.addEventListener('pointerdown', (e)=>{
+    e.preventDefault(); dragging = true; setPointerFromEvent(e); 
+    // If finger near ball, allow direct drag; otherwise drag on handle for flicks
+  });
+  canvas.addEventListener('pointermove', (e)=>{ if(!dragging) return; setPointerFromEvent(e); });
+  canvas.addEventListener('pointerup', (e)=>{
+    if(!dragging) return; setPointerFromEvent(e); dragging = false;
+    // Apply impulse based on swipe near handle
+    const dToHandle = Math.hypot(pointer.x - handleX, pointer.y - handleY);
+    const nearHandle = dToHandle < 120 * DPR;
+    const nearBall = Math.hypot(pointer.x - bx, pointer.y - by) < 80 * DPR;
+    if(nearHandle){
+      // Upward flick boosts vertical velocity of the string anchor (effectively tugging the ball)
+      vy -= Math.max(0, -pointer.vy) * 0.6; // fast upward swipe
+      vx += pointer.vx * 0.08;
+    } else if(nearBall){
+      // Direct flick to the ball
+      vx += pointer.vx * 0.06;
+      vy += pointer.vy * 0.06;
+    }
+  });
+
+  // Restart
+  function reset(){
+    handleX = W*0.5;
+    bx = handleX; by = handleY + tetherLen - ballR - 4*DPR;
+    vx = 0; vy = 0; streak = 0; updateHUD();
+  }
+  restartBtn.addEventListener('click', reset);
+
+  // --- Physics integration ---
+  function step(dt){
+    // Handle movement by tilt (gamma ~ -90..90). Clamp and smooth.
+    if(useMotion){
+      const target = W*0.5 + (gamma/30) * (W*0.35);
+      handleX += (target - handleX) * 0.15; // smooth follow
+    }
+
+    // Dragging handle horizontally when touching near handle
+    if(dragging){
+      const d = Math.hypot(pointer.x - handleX, pointer.y - handleY);
+      if(d < 140*DPR){
+        handleX += (pointer.x - handleX) * 0.3;
+      }
+    }
+
+    // Gravity
+    vy += g * dt;
+
+    // Integrate
+    bx += vx * dt;
+    by += vy * dt;
+
+    // String constraint: keep ball at most tetherLen away from handle
+    const dx = bx - handleX;
+    const dy = by - handleY;
+    const dist = Math.hypot(dx, dy);
+    const maxLen = tetherLen;
+    if(dist > maxLen){
+      const nX = dx / dist, nY = dy / dist;
+      // snap to circle boundary
+      bx = handleX + nX * maxLen;
+      by = handleY + nY * maxLen;
+      // reflect velocity along normal to prevent stretching
+      const vDotN = vx * nX + vy * nY;
+      if(vDotN > 0){
+        vx -= vDotN * nX;
+        vy -= vDotN * nY;
+      }
+      // add slight tug toward the handle to simulate string tension
+      vx -= nX * 80 * dt;
+      vy -= nY * 80 * dt;
+    }
+
+    // Air damping
+    vx *= 0.999;
+    vy *= 0.999;
+
+    // World bounds (soft)
+    if(bx < ballR){ bx = ballR; vx *= -0.4; }
+    if(bx > W-ballR){ bx = W-ballR; vx *= -0.4; }
+    if(by > H-ballR){ by = H-ballR; vy *= -0.2; }
+
+    // Catch detection
+    const cup = cupPos();
+    const d2cup = Math.hypot(bx - cup.x, by - cup.y);
+    const speed = Math.hypot(vx, vy);
+    // success if ball goes inside cup and is not too fast and string is above cup (approx)
+    if(d2cup < cupR - 4*DPR && speed < 520 && by < handleY + 20*DPR){
+      onCatch();
+    }
+  }
+
+  function onCatch(){
+    score += 100 + Math.round(Math.max(0, 40*streak));
+    streak += 1;
+    updateHUD();
+    // Reset ball on string but keep slight offset so you can chain catches
+    by = cupPos().y + 8*DPR;
+    vx *= 0.2; vy = -420; // small pop-up for feel
+    showToast('ナイスキャッチ！ +'+(100 + Math.round(Math.max(0, 40*(streak-1)))));
+  }
+
+  function updateHUD(){
+    scoreEl.textContent = `SCORE ${score}`;
+    streakEl.textContent = `STREAK ${streak}`;
+  }
+
+  // --- Rendering ---
+  function draw(){
+    // Background gradient
+    const grd = ctx.createLinearGradient(0,0,0,H);
+    grd.addColorStop(0, '#0f1224');
+    grd.addColorStop(1, '#0b0e1d');
+    ctx.fillStyle = grd; ctx.fillRect(0,0,W,H);
+
+    // Guidelines
+    ctx.globalAlpha = 0.08;
+    ctx.strokeStyle = '#8aa0ff';
+    ctx.lineWidth = 2 * DPR; 
+    for(let y=H*0.2; y<=H*0.9; y+=80*DPR){
+      ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+
+    // Cup (大皿)
+    const {x:cx, y:cy} = cupPos();
+    // stem
+    ctx.strokeStyle = '#f1f2f9';
+    ctx.lineWidth = 8*DPR;
+    ctx.beginPath();
+    ctx.moveTo(handleX, handleY+50*DPR);
+    ctx.lineTo(handleX, cy);
+    ctx.stroke();
+
+    // cup rim
+    ctx.fillStyle = '#ffcc66';
+    ctx.beginPath();
+    ctx.arc(cx, cy, rimR, Math.PI, 0);
+    ctx.lineTo(cx+rimR, cy+10*DPR);
+    ctx.arc(cx, cy+10*DPR, rimR, 0, Math.PI, true);
+    ctx.closePath();
+    ctx.fill();
+
+    // cup inner (for visual feedback on near-catch)
+    ctx.fillStyle = '#f6e7c2';
+    ctx.beginPath();
+    ctx.arc(cx, cy+4*DPR, cupR, Math.PI, 0);
+    ctx.lineTo(cx+cupR, cy+10*DPR);
+    ctx.arc(cx, cy+10*DPR, cupR, 0, Math.PI, true);
+    ctx.closePath();
+    ctx.fill();
+
+    // Handle knob
+    ctx.fillStyle = '#d2d7ff';
+    ctx.beginPath();
+    ctx.arc(handleX, handleY+60*DPR, 14*DPR, 0, Math.PI*2);
+    ctx.fill();
+
+    // String
+    ctx.strokeStyle = '#cfe4ff';
+    ctx.lineWidth = 2*DPR;
+    ctx.beginPath();
+    ctx.moveTo(handleX, handleY);
+    ctx.lineTo(bx, by);
+    ctx.stroke();
+
+    // Ball shadow
+    ctx.globalAlpha = 0.3;
+    ctx.beginPath();
+    ctx.ellipse(bx, Math.min(H-6*DPR, by + 22*DPR), ballR*1.2, ballR*0.6, 0, 0, Math.PI*2);
+    ctx.fillStyle = '#000';
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    // Ball
+    const grd2 = ctx.createRadialGradient(bx - ballR*0.3, by - ballR*0.3, ballR*0.2, bx, by, ballR);
+    grd2.addColorStop(0, '#ff7a7a');
+    grd2.addColorStop(1, '#c93a3a');
+    ctx.fillStyle = grd2;
+    ctx.beginPath();
+    ctx.arc(bx, by, ballR, 0, Math.PI*2);
+    ctx.fill();
+
+    // Ball highlight
+    ctx.globalAlpha = 0.25;
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.arc(bx - ballR*0.35, by - ballR*0.35, ballR*0.35, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    // HUD hints
+    ctx.fillStyle = '#cfd6ff';
+    ctx.font = `${14*DPR}px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto`;
+    ctx.textAlign = 'center';
+    ctx.fillText('上向きにフリックして玉を皿に入れよう！', W*0.5, 24*DPR);
+    ctx.font = `${12*DPR}px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto`;
+    ctx.fillText('傾けて左右移動（許可が必要）/ 近くをドラッグで操作', W*0.5, 44*DPR);
+  }
+
+  // --- Main loop ---
+  let last = performance.now();
+  function loop(now){
+    let dt = Math.min((now - last)/1000, dtMax); last = now;
+    // Fixed steps for stable physics when tab wakes from sleep
+    const h = 1/120; // simulation substep
+    while(dt > 0){
+      const stepDt = Math.min(h, dt); dt -= stepDt; step(stepDt);
+    }
+    draw();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  // Page visibility (pause physics integration if needed)
+  document.addEventListener('visibilitychange', ()=>{
+    last = performance.now();
+  });
+
+  // First run
+  maybeAskMotion();
+  updateHUD();
+})();
+</script>
+</body>
+</html>
